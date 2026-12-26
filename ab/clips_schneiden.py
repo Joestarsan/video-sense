@@ -109,8 +109,26 @@ def quellen_sammeln(eingaben):
         if re.match(r"https?://", e):
             QUELLEN.mkdir(exist_ok=True)
             print(f"Lade {e} ...")
-            subprocess.run(["yt-dlp", "-f", "mp4/best", "-o", str(QUELLEN / "%(id)s.%(ext)s"), e], check=True)
-            videos += [p for p in sorted(QUELLEN.iterdir()) if p.suffix.lower() in ENDUNGEN]
+            try:
+                # yt-dlp sagt selbst, welche Datei es geschrieben hat (auch wenn
+                # sie schon da war); alles andere in QUELLEN gehoert nicht dazu.
+                lauf = subprocess.run(
+                    ["yt-dlp", "-f", "mp4/best", "--no-simulate",
+                     "--print", "after_move:filepath",
+                     "-o", str(QUELLEN / "%(id)s.%(ext)s"), e],
+                    check=True, capture_output=True, text=True)
+            except FileNotFoundError:
+                print(f"yt-dlp nicht gefunden, uebersprungen: {e}", file=sys.stderr)
+                continue
+            except subprocess.CalledProcessError:
+                print(f"Download fehlgeschlagen: {e}", file=sys.stderr)
+                continue
+            geladen = [Path(zeile.strip()) for zeile in lauf.stdout.splitlines() if zeile.strip()]
+            geladen = [p for p in geladen if p.is_file() and p.suffix.lower() in ENDUNGEN]
+            if not geladen:
+                print(f"Download fehlgeschlagen: {e}", file=sys.stderr)
+                continue
+            videos += geladen
             continue
         p = Path(e)
         if p.is_dir():

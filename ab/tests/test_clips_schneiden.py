@@ -96,4 +96,44 @@ with tempfile.TemporaryDirectory() as tmp:
     assert {p.name for p in tmp.iterdir()} == {"videos", "skipped", "stopped"}
     print("A half-written clip is removed.")
 
+    # A link must add only its own video, never earlier downloads that happen
+    # to lie in ab/quellen/. subprocess.run is faked: no real download.
+    quellen = tmp / "quellen"
+    quellen.mkdir()
+    (quellen / "old1.mp4").write_bytes(b"old")
+    (quellen / "old2.mp4").write_bytes(b"old")
+
+    def fake_download(cmd, **kwargs):
+        assert cmd[0] == "yt-dlp" and "after_move:filepath" in cmd, cmd
+        url = cmd[-1]
+        if "broken" in url:
+            raise subprocess.CalledProcessError(1, cmd)
+        if "missing-tool" in url:
+            raise FileNotFoundError("yt-dlp")
+        name = "already.mp4" if "already" in url else "new.mp4"
+        target = quellen / name
+        target.write_bytes(b"video")  # for "already" the file was there before
+        return subprocess.CompletedProcess(cmd, 0, stdout=f"{target}\n", stderr="")
+
+    fehler = io.StringIO()
+    with mock.patch.object(clips_schneiden, "QUELLEN", quellen), \
+            mock.patch.object(clips_schneiden.subprocess, "run", fake_download), \
+            contextlib.redirect_stderr(fehler), contextlib.redirect_stdout(io.StringIO()):
+        got = clips_schneiden.quellen_sammeln(["https://example.com/v"])
+        assert [p.name for p in got] == ["new.mp4"], got
+
+        (quellen / "already.mp4").write_bytes(b"video")
+        got = clips_schneiden.quellen_sammeln(["https://example.com/already"])
+        assert [p.name for p in got] == ["already.mp4"], got
+
+        # A failed download and a missing yt-dlp print one line each and do
+        # not stop the other inputs from being processed.
+        got = clips_schneiden.quellen_sammeln(
+            ["https://example.com/broken", "https://example.com/missing-tool",
+             str(videos / "a.mp4")])
+        assert [p.name for p in got] == ["a.mp4"], got
+    assert "Download fehlgeschlagen: https://example.com/broken" in fehler.getvalue(), fehler.getvalue()
+    assert "yt-dlp nicht gefunden" in fehler.getvalue(), fehler.getvalue()
+    print("A link adds only its own video; a failed or missing download is skipped.")
+
 print("All checks passed.")
