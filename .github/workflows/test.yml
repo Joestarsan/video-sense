@@ -12,12 +12,19 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest]
+        include:
+          # ubuntu-latest is 26.04, which has no setup-python build for 3.9; 24.04 does.
+          - os: ubuntu-24.04
+            python-version: "3.9"
+          - os: windows-latest
+            python-version: "3.12"
+          - os: macos-latest
+            python-version: "3.11"
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
-          python-version: "3.11"
+          python-version: ${{ matrix.python-version }}
           cache: pip
       # The action reads the Linux version from a third-party page that is sometimes unreachable.
       - name: Install ffmpeg (Linux)
@@ -26,6 +33,9 @@ jobs:
       - name: Install ffmpeg (Windows)
         if: runner.os == 'Windows'
         uses: FedericoCarboni/setup-ffmpeg@v3
+      - name: Install ffmpeg (macOS)
+        if: runner.os == 'macOS'
+        run: brew install ffmpeg
       - name: Install dependencies
         run: pip install -r requirements.txt
       - name: Tests with checks
