@@ -85,8 +85,11 @@ def hole_video(quelle, ausgabe_basis, ausgabe_fest=False):
                          "(pip install yt-dlp, oder https://github.com/yt-dlp/yt-dlp) oder eine Videodatei angeben.")
             print("Lade Video ...")
             try:
-                subprocess.run(["yt-dlp", "-q", "--no-playlist", "-f", "bv*[height<=1080]+ba/b[height<=1080]/b",
-                                "--merge-output-format", "mp4", "-o", str(ordner / "quelle.%(ext)s"), quelle],
+                # One call fetches the video, its metadata (read by hole_angaben) and any
+                # platform subtitles; -i turns a failed subtitle into a warning only.
+                subprocess.run(["yt-dlp", "-q", "-i", "--no-playlist", "-f", "bv*[height<=1080]+ba/b[height<=1080]/b",
+                                "--merge-output-format", "mp4", "--write-info-json", *UNTERTITEL_OPTIONEN,
+                                "-o", str(ordner / "quelle.%(ext)s"), quelle],
                                check=True, capture_output=True, text=True,
                                encoding="utf-8", errors="replace")
             except subprocess.CalledProcessError as e:
@@ -100,7 +103,8 @@ def hole_video(quelle, ausgabe_basis, ausgabe_fest=False):
                 _leeren_ordner_entfernen(ordner)
                 sys.exit(f"Download fehlgeschlagen (download failed): {quelle} ({e})")
             if not ziel.exists():
-                andere = [p for p in ordner.glob("quelle.*") if p.suffix != ".txt"]
+                andere = [p for p in ordner.glob("quelle.*")
+                          if p.suffix.lower() not in (".txt", ".json", ".vtt", ".srt")]
                 if not andere:
                     _leeren_ordner_entfernen(ordner)
                     sys.exit("Download fehlgeschlagen (download failed): keine Videodatei erhalten.")
@@ -116,6 +120,111 @@ def hole_video(quelle, ausgabe_basis, ausgabe_fest=False):
 
 ANGABEN = {}
 
+# Platform subtitles fetched with the download: English, German and the original
+# language of automatic captions (YouTube calls it "<lang>-orig").
+UNTERTITEL_OPTIONEN = ["--write-subs", "--write-auto-subs", "--sub-langs", "en.*,de.*,.*-orig",
+                       "--sub-format", "vtt"]
+
+
+def untertitel_art(info):
+    """{language: "uploaded" | "automatic"} for the subtitles yt-dlp chose, from its metadata."""
+    gewaehlt = info.get("requested_subtitles") or {}
+    eigene = info.get("subtitles") or {}
+    art = {}
+    for sprache, sub in gewaehlt.items():
+        name = str((sub or {}).get("name") or "")
+        automatisch = sprache not in eigene or "(ASR)" in name or "auto" in name.lower()
+        art[sprache] = "automatic" if automatisch else "uploaded"
+    return art
+
+
+_VTT_ZEIT = re.compile(r"(?:(\d+):)?(\d{1,2}):(\d{2})[.,](\d{1,3})")
+
+
+def _sekunden(text):
+    m = _VTT_ZEIT.fullmatch(text.strip())
+    if not m:
+        raise ValueError(text)
+    h, mi, s, ms = m.groups()
+    return int(h or 0) * 3600 + int(mi) * 60 + int(s) + int(ms.ljust(3, "0")) / 1000
+
+
+def lies_untertitel(text):
+    """Turn WebVTT (or SRT) text into [{"start", "ende", "text"}], times in seconds.
+
+    Drops styling tags and inline word timings, and the lines that rolling automatic
+    captions repeat from the cue before, so every spoken line appears once.
+    """
+    import html
+    liste, letzte = [], None
+    for block in re.split(r"\n\s*\n", text.replace("\r\n", "\n").replace("\r", "\n").lstrip("\ufeff")):
+        zeilen = [z for z in block.split("\n") if z.strip()]
+        k = next((i for i, z in enumerate(zeilen) if "-->" in z), None)
+        if k is None:
+            continue                      # header, NOTE, STYLE, REGION
+        von, _, bis = zeilen[k].partition("-->")
+        try:
+            start, ende = _sekunden(von), _sekunden(bis.split()[0] if bis.split() else "")
+        except ValueError:
+            continue
+        for z in zeilen[k + 1:]:
+            z = " ".join(html.unescape(re.sub(r"<[^>]*>", "", z)).split())
+            if not z or z == letzte:
+                continue
+            liste.append({"start": round(start, 3), "ende": round(ende, 3), "text": z})
+            letzte = z
+    return liste
+
+
+def untertitel_dateien(ordner):
+    """[(language, path)] of the subtitle files next to a downloaded video."""
+    dateien = []
+    for p in sorted(Path(ordner).glob("quelle.*.*")):
+        if p.suffix.lower() in (".vtt", ".srt"):
+            dateien.append((p.name[len("quelle."):-len(p.suffix)], p))
+    return dateien
+
+
+def untertitel_zeilen(ordner, ton, zeilen_max=120):
+    """Section 'Platform subtitles': the subtitles the platform supplied, with times."""
+    dateien = untertitel_dateien(ordner)
+    if not dateien:
+        return []
+    art = ANGABEN.get("untertitel") or {}
+
+    def rang(eintrag):
+        sprache = eintrag[0]
+        return (art.get(sprache) != "uploaded", not sprache.endswith("-orig"), sprache)
+
+    gewaehlt = None
+    for sprache, pfad in sorted(dateien, key=rang):
+        try:
+            liste = lies_untertitel(pfad.read_text(encoding="utf-8", errors="replace"))
+        except OSError as e:
+            print(f"Note: subtitles {pfad.name} not readable: {e}", file=sys.stderr)
+            continue
+        if liste:
+            gewaehlt = sprache, pfad, liste
+            break
+    if not gewaehlt:
+        return []
+    sprache, pfad, liste = gewaehlt
+    quelle = {"uploaded": "uploaded by the creator", "automatic": "generated automatically by the platform"}
+    whisper = bool((ton or {}).get("woerter"))
+    z = ["", "## Platform subtitles", "",
+         f"Language `{sprache}`, {quelle.get(art.get(sprache), 'source not stated')}, file `{pfad}`. "
+         + ("Whisper's transcript with word times is above. Where the words differ, uploaded subtitles are "
+            "usually right about the words and Whisper about the timing." if whisper else
+            "No Whisper transcript in this run, so these lines are the only text of what is said."), ""]
+    for e in liste[:zeilen_max]:
+        z.append(f"- {zeit(e['start'])}  {e['text']}  ({e['start']:.2f}-{e['ende']:.2f} s)")
+    if len(liste) > zeilen_max:
+        z.append(f"- ... {len(liste) - zeilen_max} more lines in `{pfad.name}`")
+    andere = [s for s, _ in dateien if s != sprache]
+    if andere:
+        z.append(f"- Also available: {', '.join(andere)} (files `quelle.<language>.vtt` in the same folder)")
+    return z
+
 
 def hole_angaben(quelle, ordner):
     """Liest, was die Plattform zum Video mitliefert (Song, Kuenstler, Ersteller, Beschreibung).
@@ -127,11 +236,16 @@ def hole_angaben(quelle, ordner):
         if datei.exists():
             ANGABEN.update(json.loads(datei.read_text(encoding="utf-8")))
             return
-        if shutil.which("yt-dlp") is None:
-            return
-        aus = subprocess.run(["yt-dlp", "-q", "--no-playlist", "--skip-download", "-J", quelle],
-                             capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=120)
-        d = json.loads(aus.stdout)
+        info = ordner / "quelle.info.json"
+        if info.is_file():
+            # Written by the download in hole_video, so no second yt-dlp call is needed.
+            d = json.loads(info.read_text(encoding="utf-8"))
+        else:
+            if shutil.which("yt-dlp") is None:
+                return
+            aus = subprocess.run(["yt-dlp", "-q", "--no-playlist", "--skip-download", "-J", quelle],
+                                 capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=120)
+            d = json.loads(aus.stdout)
         kuenstler = d.get("artist") or ", ".join(d.get("artists") or []) or None
         angaben = {
             "url": d.get("webpage_url") or quelle,
@@ -142,8 +256,13 @@ def hole_angaben(quelle, ordner):
             "kuenstler": kuenstler,
             "album": d.get("album"),
         }
+        art = untertitel_art(d)
+        if art:
+            angaben["untertitel"] = art
         datei.write_text(json.dumps(angaben, ensure_ascii=False, indent=2), encoding="utf-8")
         ANGABEN.update(angaben)
+        # The full metadata is large and may hold personal data; quelle.json keeps what is used.
+        info.unlink(missing_ok=True)
     except Exception as e:
         print(f"Hinweis: Angaben zum Video (Song, Ersteller) nicht lesbar: {e}", file=sys.stderr)
 
@@ -352,15 +471,89 @@ def pruef_abschnitte(anker, min_dauer=1.5, laenge=3.0, max_abschnitte=16):
     return abs_
 
 
-def verborgene_bewegung(video, ordner, anker, max_abschnitte=16, max_voll=3):
-    """Sucht Formen, die nur in der Bewegung oder im Flimmern stecken (bewegungsbild.versteckt).
+# A borderline case ("possible"): the map passes the split-half test and has a plausible size, and exactly one of the
+# three single-frame visibility checks fails, by less than this factor of its threshold. Normal footage fails the
+# visibility checks clearly (the moving thing is visible), so it stays silent.
+GRENZFALL_FAKTOR = 1.25
 
-    Erst eine schnelle Vorpruefung je Abschnitt (verkleinert, wenige Bildpaare); die vollen Karten nur, wo sie anschlaegt.
-    Gibt Zeilen fuer den Bericht zurueck und merkt sie sich in VERBORGEN. Darf nie abbrechen.
+
+def verborgen_stufe(v):
+    """'likely', 'possible' or None for a result of bewegungsbild.versteckt."""
+    if not v:
+        return None
+    if v["versteckt"]:
+        return "likely"
+    import bewegungsbild as bb
+    if v["zuverlaessigkeit"] < bb.SCHWELLE_ZUVERLAESSIG or not 0.01 <= v["flaeche"] <= 0.7:
+        return None
+    anteile = [v["sicht_z"] / bb.SCHWELLE_SICHTBAR_Z, v["sicht_kante"] / bb.SCHWELLE_SICHTBAR_KANTE,
+               v["sicht_korr"] / bb.SCHWELLE_SICHTBAR_KORR]
+    if sum(x >= 1 for x in anteile) == 1 and max(anteile) < GRENZFALL_FAKTOR:
+        return "possible"
+    return None
+
+
+def ausschnitt_bild(video, v, von, bis, ausschnitt, datei, breite_min=600):
+    """Write the best map cut to the found area (with a margin), contrast-stretched and enlarged, next to the same
+    window of an ordinary frame. Returns the area as [x, y, w, h] in video pixels."""
+    import cv2
+    import numpy as np
+    from scripts.bilddatei import schreibe_bild
+    from scripts.videodatei import oeffne_video, zum_bild
+    maske, karte = v["maske"], np.asarray(v["karte_bild"], np.float32)
+    mh, mb = maske.shape
+    ys, xs = np.nonzero(maske)
+    x0, x1, y0, y1 = int(xs.min()), int(xs.max()) + 1, int(ys.min()), int(ys.max()) + 1
+    rand = max(4, int(0.15 * max(x1 - x0, y1 - y0)))
+    x0, y0, x1, y1 = max(0, x0 - rand), max(0, y0 - rand), min(mb, x1 + rand), min(mh, y1 + rand)
+
+    cap, fps, _ = oeffne_video(str(video), bis)
+    zum_bild(cap, int((von + bis) / 2 * fps))
+    ok, bild = cap.read()
+    cap.release()
+    if not ok:
+        raise RuntimeError("no frame for the comparison")
+    if ausschnitt:
+        ax, ay, ab, ah = ausschnitt
+        bild = bild[ay:ay + ah, ax:ax + ab]
+    else:
+        ax, ay = 0, 0
+    rh, rb = bild.shape[:2]
+    bild = cv2.resize(bild, (mb, mh), interpolation=cv2.INTER_AREA)
+
+    teil = karte[y0:y1, x0:x1]
+    lo, hi = np.percentile(teil, 1), np.percentile(teil, 99)
+    teil = np.clip(255 * (teil - lo) / (hi - lo + 1e-12), 0, 255).astype(np.uint8)
+    teil = cv2.cvtColor(teil, cv2.COLOR_GRAY2BGR)
+    einzel = bild[y0:y1, x0:x1]
+    f = max(1.0, breite_min / teil.shape[1])
+    groesse = (int(round(teil.shape[1] * f)), int(round(teil.shape[0] * f)))
+    teil = cv2.resize(teil, groesse, interpolation=cv2.INTER_CUBIC)
+    einzel = cv2.resize(einzel, groesse, interpolation=cv2.INTER_CUBIC)
+    kopf = 36
+    leinwand = np.full((groesse[1] + kopf, 2 * groesse[0] + 16, 3), 40, np.uint8)
+    leinwand[kopf:, :groesse[0]] = teil
+    leinwand[kopf:, groesse[0] + 16:] = einzel
+    for x, text in ((8, "motion/flicker map"), (groesse[0] + 24, "single frame, same window")):
+        cv2.putText(leinwand, text, (x, 25), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (235, 235, 235), 2, cv2.LINE_AA)
+    Path(datei).parent.mkdir(parents=True, exist_ok=True)
+    schreibe_bild(datei, leinwand)
+    sx, sy = rb / mb, rh / mh
+    return [int(ax + x0 * sx), int(ay + y0 * sy), int(round((x1 - x0) * sx)), int(round((y1 - y0) * sy))]
+
+
+def verborgene_bewegung(video, ordner, anker, max_abschnitte=16, max_voll=3):
+    """Look for shapes that exist only in motion or flicker (bewegungsbild.versteckt).
+
+    A quick pre-check per section (scaled down, few frame pairs); the full maps only where it fires. A hit gets a
+    close-up versteckt_ausschnitt.png, so the reader can see for itself what is hidden. Returns report lines (also kept
+    in VERBORGEN, details in VERBORGEN_INFO). Never raises.
     """
     import shutil
     VERBORGEN.clear()
     VERBORGEN_TREFFER.clear()
+    VERBORGEN_INFO.clear()
+    VERBORGEN_FEHLER.clear()
     try:
         from bewegungsbild import versteckt
         ziel = Path(ordner) / "bewegungsbilder"
@@ -374,7 +567,7 @@ def verborgene_bewegung(video, ordner, anker, max_abschnitte=16, max_voll=3):
                 if v is None:
                     continue
                 geprueft += 1
-                if not v["versteckt"]:
+                if not verborgen_stufe(v):
                     continue
                 if voll >= max_voll:
                     weitere.append(f"{von:.1f}-{bis:.1f}")
@@ -382,33 +575,325 @@ def verborgene_bewegung(video, ordner, anker, max_abschnitte=16, max_voll=3):
                 voll += 1
                 unter = ziel / f"szene_{nr:02d}_{von:.1f}s"
                 v = versteckt(str(video), str(unter), von, bis, ausschnitt, max_paare=90)
-                if not v or not v["versteckt"]:
+                stufe = verborgen_stufe(v)
+                if not stufe or not v["maske"].any():
                     continue
+                bild = unter / "versteckt_ausschnitt.png"
+                try:
+                    rahmen = ausschnitt_bild(video, v, von, bis, ausschnitt, bild)
+                except Exception as e:
+                    print(f"Note: close-up of the hidden shape failed: {e}", file=sys.stderr)
+                    VERBORGEN_FEHLER.append(f"close-up {von:.1f}-{bis:.1f} s")
+                    rahmen, bild = None, None
                 VERBORGEN_TREFFER.append(nr)
-                ort = f", Ausschnitt x,y,b,h = {ausschnitt}" if ausschnitt else ""
+                VERBORGEN_INFO.append({"stage": stufe, "scene": nr, "from_s": round(von, 1), "to_s": round(bis, 1),
+                                       "area": rahmen, "image": str(bild) if bild else None})
+                urteil = ("**hidden shape likely**" if stufe == "likely" else
+                          "**possible hidden structure** (borderline: one single-frame check only just fails)")
+                ansehen = f"Look at `{bild}` first (map close-up next to a normal frame). " if bild else ""
                 VERBORGEN.append(
-                    f"- Szene {nr} ({von:.1f}-{bis:.1f} s{ort}): **versteckte Form wahrscheinlich**. Beste Karte "
-                    f"{v['karte']} (Zuverlaessigkeit {v['zuverlaessigkeit']:.2f}, Flaeche {100 * v['flaeche']:.0f} % des "
-                    f"Bildes), im Einzelbild nicht sichtbar. Ansehen: `{v['karte_datei']}`; ausserdem in `{unter}`: "
-                    f"`bewegungsbild.png`, `stetigkeit.png`, `wechselrate.png`, `wechseltakt.png`, `wechselzwei.png`")
+                    f"- Scene {nr} ({von:.1f}-{bis:.1f} s, area x,y,w,h = {rahmen}): {urteil}. Best map {v['karte']} "
+                    f"(split-half reliability {v['zuverlaessigkeit']:.2f}, {100 * v['flaeche']:.0f} % of the "
+                    f"searched area). {ansehen}More maps in `{unter}`: `bewegungsbild.png`, `stetigkeit.png`, "
+                    f"`wechselrate.png`, `wechseltakt.png`, `wechselzwei.png`")
             except Exception as e:
-                print(f"Hinweis: Pruefung {von:.1f}-{bis:.1f} s fehlgeschlagen: {e}", file=sys.stderr)
+                print(f"Note: check {von:.1f}-{bis:.1f} s failed: {e}", file=sys.stderr)
+                VERBORGEN_FEHLER.append(f"{von:.1f}-{bis:.1f} s")
         if weitere and VERBORGEN_TREFFER:
-            VERBORGEN.append("- Weitere Abschnitte mit Treffer in der Vorpruefung (nicht voll gerechnet), Sekunden: " + ", ".join(weitere))
+            VERBORGEN.append("- More sections that fired in the pre-check (not fully computed), seconds: " + ", ".join(weitere))
         if not geprueft:
-            VERBORGEN.append("- Keine Abschnitte auf versteckte Formen geprueft.")
+            VERBORGEN.append("- No sections checked for hidden shapes.")
         elif not VERBORGEN_TREFFER:
-            VERBORGEN[:] = [f"- Keine versteckte Form gefunden, geprueft: {geprueft} Abschnitte (Szenen oder Teile langer Szenen)."]
+            VERBORGEN[:] = [f"- No hidden shape found; checked {geprueft} sections (scenes or parts of long scenes)."]
     except Exception as e:
-        print(f"Hinweis: Suche nach versteckter Form fehlgeschlagen: {e}", file=sys.stderr)
+        print(f"Note: search for hidden shapes failed: {e}", file=sys.stderr)
+        VERBORGEN_FEHLER.append("whole search")
+    if VERBORGEN_FEHLER:
+        VERBORGEN.append("- The search for hidden shapes is incomplete, it failed for: " + ", ".join(VERBORGEN_FEHLER))
     return VERBORGEN
 
 
 VERBORGEN_TREFFER = []
 VERBORGEN = []
+VERBORGEN_INFO = []
+VERBORGEN_FEHLER = []
 
 
-def schreibe_bericht(video, ordner, anker, strom, frage):
+CACHE_DATEI = "cache.json"
+CACHE_SCHEMA = 1
+
+
+def inhalt_kennung(quelle, video):
+    """What the result cache recognises a video by: the URL, or the SHA-256 of the file."""
+    if re.match(r"^https?://", quelle):
+        return quelle
+    summe = hashlib.sha256()
+    with open(video, "rb") as datei:
+        for block in iter(lambda: datei.read(1 << 20), b""):
+            summe.update(block)
+    return "sha256:" + summe.hexdigest()
+
+
+def code_version():
+    """SHA-256 over the code that measures: every module next to erleben.py, scripts/ and
+    hoerbild/, plus the hidden-shape search in this file. A report-only change in
+    erleben.py keeps the cache; any change to a measurement starts afresh."""
+    import inspect
+    summe = hashlib.sha256()
+    dateien = [f for f in PROJEKT.glob("*.py") if f.name != "erleben.py"]
+    dateien += list((PROJEKT / "scripts").glob("*.py")) + list((PROJEKT / "hoerbild").rglob("*.py"))
+    for f in sorted(dateien):
+        summe.update(f.relative_to(PROJEKT).as_posix().encode("utf-8") + b"\0" + f.read_bytes() + b"\0")
+    for funktion in (rauschbereich, pruef_abschnitte, verborgen_stufe, ausschnitt_bild, verborgene_bewegung):
+        summe.update(inspect.getsource(funktion).encode("utf-8"))
+    return summe.hexdigest()[:16]
+
+
+def cache_optionen(a):
+    """The switches that change what is measured (not the question or the video model)."""
+    return {"speech": not a.ohne_sprache, "listening": not a.ohne_klang, "music": not a.ohne_musik,
+            "motion": not a.ohne_motion, "hidden": not a.ohne_verborgen}
+
+
+def lies_cache(ordner, kennung, optionen, version):
+    """The stored fingerprint if the folder holds a complete result for exactly this
+    video, these options and this code, else None."""
+    try:
+        c = json.loads((Path(ordner) / CACHE_DATEI).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(c, dict) or (c.get("schema"), c.get("video"), c.get("options"), c.get("code")) != \
+            (CACHE_SCHEMA, kennung, optionen, version):
+        return None
+    if c.get("listening_missing"):
+        from klang import hoer_modell_da
+        if hoer_modell_da():
+            return None
+    noetig = ["anker.json", "zeitachse.png"] + (["motion.json"] if optionen["motion"] else [])
+    if not all((Path(ordner) / f).is_file() for f in noetig):
+        return None
+    return c
+
+
+def schreibe_cache(ordner, kennung, optionen, version, ohne_hoermodell=False):
+    daten = {"schema": CACHE_SCHEMA, "video": kennung, "options": optionen, "code": version,
+             "listening_missing": ohne_hoermodell,
+             "hidden": list(VERBORGEN), "hidden_hits": list(VERBORGEN_TREFFER), "hidden_info": list(VERBORGEN_INFO)}
+    try:
+        (Path(ordner) / CACHE_DATEI).write_text(json.dumps(daten, ensure_ascii=False, indent=1), encoding="utf-8")
+    except OSError as e:
+        print(f"Note: result cache not saved: {e}", file=sys.stderr)
+
+
+def _zeitliste(zeiten, max_zahl=5):
+    """'1.20 s, 3.45 s (+2 more)' for a list of times in seconds."""
+    teile = [f"{t:.2f} s" for t in zeiten[:max_zahl]]
+    rest = len(zeiten) - max_zahl
+    return ", ".join(teile) + (f" (+{rest} more)" if rest > 0 else "")
+
+
+def motion_zeilen(motion, ordner):
+    """The key lines of motion.json for the report (about ten); motion.md has everything."""
+    if not motion:
+        return []
+    z = ["", "## Motion timing", "",
+         f"Measured by motion.py on every frame. Full tables (each cut, peak and stop with its offset): "
+         f"`{ordner / 'motion.md'}`", ""]
+    t, c, v = motion.get("timing"), motion["cadence"], motion["video"]
+    if t:
+        z.append(f"- Beat: {t['beats']} beats from {t['beat_source']}, about {t['tempo_bpm']} BPM, "
+                 f"\"on the grid\" = within {t['tolerance_ms']} ms. The beat tracker can be wrong (half/double tempo).")
+        for key, label in (("cuts", "Cuts"), ("motion_peaks", "Motion peaks"), ("motion_stops", "Motion stops")):
+            m = t["summary"].get(key) or {}
+            if not m.get("count"):
+                continue
+            z.append(f"- {label}: {m['count']}, {round(100 * m['on_quarter_share'])} % on the beat "
+                     f"(chance {round(100 * m['chance_quarter_share'])} %, p={m['p_quarter']:.3f}), "
+                     f"{round(100 * m['on_eighth_grid_share'])} % on the 1/8 grid "
+                     f"(chance {round(100 * m['chance_eighth_share'])} %), median offset {m['median_offset_ms']:+d} ms, "
+                     f"{m['tendency']}")
+    else:
+        z.append("- Beat timing: not measured (no audio or no usable beat).")
+    zeile = (f"- Held frames (no visible change): {c['held_frames']} of {v['frames']} "
+             f"({round(100 * c['held_share'])} %)")
+    if c.get("stepped"):
+        zeile += "; new picture only every k-th frame: " + ", ".join(
+            f"on {x['on']}s {x['start_s']:.2f}-{x['end_s']:.2f} s" for x in c["stepped"][:3])
+        if len(c["stepped"]) > 3:
+            zeile += f" (+{len(c['stepped']) - 3} more)"
+    z.append(zeile)
+    if c.get("stills"):
+        z.append(f"- Still stretches (from 0.5 s, freeze or static picture): {len(c['stills'])} at "
+                 + _zeitliste([x["start_s"] for x in c["stills"]]))
+    if c.get("flashes"):
+        z.append(f"- Flash frames (1-2 frames): {len(c['flashes'])} at " + _zeitliste([x["time_s"] for x in c["flashes"]]))
+    if c.get("speed_changes"):
+        z.append(f"- Jumps in motion energy within a shot (speed ramp or something entering, check the frames): "
+                 f"{len(c['speed_changes'])} at " + _zeitliste([x["time_s"] for x in c["speed_changes"]]))
+    z += [f"- Note: {n}" for n in motion.get("notes", [])[:2]]
+    return z + [""]
+
+
+RHYTHMUS_EN = {"ruhig": "calm", "mittel": "medium", "schnell": "fast", "sehr schnell": "very fast"}
+KAMERA_EN = {"stand": "still", "schwenk": "moving/panning", "zoom": "zooming", "wackeln": "shaky",
+             "drehung": "rotating", "uncertain": "unclear"}
+WENDE_EN = {"Abschnittswechsel": "section change", "Einsatz/Drop": "entry/drop", "Break/Rückzug": "break"}
+
+
+def _szene_bei(anker, t):
+    for s in anker.get("szenen") or []:
+        if s["start"] <= t < s["ende"]:
+            return s
+    return (anker.get("szenen") or [None])[-1]
+
+
+def _bild_von(ordner, unter, nr):
+    """'streifen/szene_03.jpg' if that image exists, else None."""
+    name = f"{'szene' if unter != 'uebergaenge' else 'schnitt'}_{nr:02d}.jpg"
+    return f"{unter}/{name}" if (Path(ordner) / unter / name).is_file() else None
+
+
+def _szenen_bild(ordner, szene):
+    return (_bild_von(ordner, "streifen", szene["nr"]) or _bild_von(ordner, "spuren", szene["nr"])) if szene else None
+
+
+def _wendepunkte(ton):
+    m = (ton or {}).get("musik") or {}
+    if not m.get("zuverlaessig"):
+        return []
+    return (((m.get("vergleich") or {}).get("wendepunkte")) or {}).get("punkte") or []
+
+
+def _wende_typ(typ):
+    return " + ".join(WENDE_EN.get(t.strip(), t.strip()) for t in str(typ).split("+"))
+
+
+def blickpunkte(anker, motion, ordner, anzahl=3):
+    """The most striking moments, from measured values only: [(seconds, reason, image or None)]."""
+    kandidaten = []
+    ps = [p for p in anker.get("pro_szene") or [] if p.get("bewegung_spitze")]
+    if ps:
+        p = max(ps, key=lambda x: x["bewegung_spitze"])
+        t = float(p.get("bewegung_spitze_zeit") or 0.0)
+        kandidaten.append((t, f"strongest motion peak (scene {p['nr']})", _bild_von(ordner, "streifen", p["nr"])))
+    schnitte = anker.get("schnitte") or []
+    punkte = _wendepunkte(anker.get("ton"))
+    getroffen = sorted((p for p in punkte if p.get("treffer")), key=lambda p: "drop" not in p["typ"].lower())
+    for p in getroffen[:1]:
+        j = min(range(len(schnitte)), key=lambda i: abs(schnitte[i] - p["schnitt_s"])) if schnitte else None
+        bild = _bild_von(ordner, "uebergaenge", j + 1) if j is not None else None
+        kandidaten.append((float(p["schnitt_s"]), f"music {_wende_typ(p['typ'])} with a cut",
+                           bild or _szenen_bild(ordner, _szene_bei(anker, p["schnitt_s"]))))
+    if not getroffen and punkte:
+        p = next((p for p in punkte if "drop" in p["typ"].lower()), punkte[0])
+        kandidaten.append((float(p["zeit_s"]), f"music {_wende_typ(p['typ'])} without a cut",
+                           _szenen_bild(ordner, _szene_bei(anker, p["zeit_s"]))))
+    szenen = {s["nr"]: s for s in anker.get("szenen") or []}
+    bew = [p.get("bewegung_mittel") or 0.0 for p in anker.get("pro_szene") or []]
+    if bew and szenen:
+        grenze = sorted(bew)[len(bew) // 2]
+        ruhig = [szenen[p["nr"]] for p in anker["pro_szene"]
+                 if p["nr"] in szenen and (p.get("bewegung_mittel") or 0.0) <= grenze and szenen[p["nr"]]["dauer"] >= 1.0]
+        if ruhig:
+            s = max(ruhig, key=lambda x: x["dauer"])
+            kandidaten.append(((s["start"] + s["ende"]) / 2, f"longest calm shot ({s['dauer']:.1f} s, scene {s['nr']})",
+                               _szenen_bild(ordner, s)))
+    blitze = ((motion or {}).get("cadence") or {}).get("flashes") or []
+    if blitze:
+        t = float(blitze[0]["time_s"])
+        kandidaten.append((t, f"flash frame ({len(blitze)} in total)", _szenen_bild(ordner, _szene_bei(anker, t))))
+    hp = ((anker.get("ton") or {}).get("musik") or {}).get("hoehepunkt") or {}
+    if hp.get("aussagekraeftig") and ((anker.get("ton") or {}).get("musik") or {}).get("zuverlaessig"):
+        t = float(hp["start"])
+        kandidaten.append((t, "music climax begins", _szenen_bild(ordner, _szene_bei(anker, t))))
+    gewaehlt = []
+    for k in kandidaten:
+        if all(abs(k[0] - g[0]) > 0.5 for g in gewaehlt):
+            gewaehlt.append(k)
+        if len(gewaehlt) == anzahl:
+            break
+    return gewaehlt
+
+
+def kurzfassung_zeilen(anker, motion, ordner):
+    """Section 'At a glance' (at most 8 lines): what a reader must know first, from measured values only."""
+    v, rh, ton = anker["video"], anker.get("schnittrhythmus") or {}, anker.get("ton")
+    z = []
+    hinweise = sorted(VERBORGEN_INFO, key=lambda x: x["stage"] != "likely")
+    if hinweise:
+        h = hinweise[0]
+        ort = (f"at x,y,w,h = {','.join(str(x) for x in h['area'])}" if h.get("area") else "in the picture")
+        bild = f"`{h['image']}`" if h.get("image") else "the maps in section 'Versteckte Formen'"
+        mehr = f" ({len(hinweise) - 1} more in section 'Versteckte Formen')" if len(hinweise) > 1 else ""
+        if h["stage"] == "likely":
+            z.append(f"- **Something is hidden in motion/flicker {ort}, seconds {h['from_s']:.1f}-{h['to_s']:.1f}.** "
+                     f"Look at {bild} and read what it shows; it is not visible in single frames.{mehr}")
+        else:
+            z.append(f"- **Possible hidden structure** in motion/flicker {ort}, seconds {h['from_s']:.1f}-{h['to_s']:.1f} "
+                     f"(borderline measurement), look at {bild} and check whether it shows anything; "
+                     f"it may be nothing.{mehr}")
+    z.append(f"- Duration {zeit(v['dauer'])} ({v['dauer']:.1f} s), {v['breite']}x{v['hoehe']}, {v['fps']:.0f} fps, "
+             f"{'with' if v.get('hat_ton') else 'without'} sound")
+    schnitte = anker.get("schnitte") or []
+    zeile = f"- Cuts: {len(schnitte)}"
+    if rh.get("einschaetzung"):
+        zeile += (f", rhythm {RHYTHMUS_EN.get(rh['einschaetzung'], rh['einschaetzung'])} (median shot "
+                  f"{rh.get('median_dauer', '?')} s, longest {rh.get('laengste', '?')} s)")
+    z.append(zeile)
+    t = (motion or {}).get("timing")
+    if t:
+        c = t["summary"].get("cuts") or {}
+        zeile = f"- Tempo about {t['tempo_bpm']} BPM"
+        if c.get("count"):
+            zeile += (f"; {round(100 * c['on_quarter_share'])} % of cuts on the beat "
+                      f"(chance {round(100 * c['chance_quarter_share'])} %, p={c['p_quarter']:.2f})")
+        z.append(zeile)
+    elif ton and ton.get("tempo_bpm"):
+        anteil = (ton.get("schnitte_auf_beat") or {}).get("anteil")
+        z.append(f"- Tempo about {ton['tempo_bpm']} BPM"
+                 + (f"; {round(100 * anteil)} % of cuts on the beat" if anteil is not None else ""))
+    elif ton:
+        z.append("- Sound: present, but silent or without a clear beat")
+    else:
+        z.append("- Sound: none")
+    punkte = _wendepunkte(ton)
+    if punkte:
+        teile = [f"{zeit(p['zeit_s'])} {_wende_typ(p['typ'])} ({'cut' if p.get('treffer') else 'no cut'})"
+                 for p in punkte[:4]]
+        z.append("- Music turning points: " + ", ".join(teile)
+                 + (f" (+{len(punkte) - 4} more)" if len(punkte) > 4 else ""))
+    kam = {}
+    for k in (anker.get("bewegung") or {}).get("kamera") or []:
+        kam[k["art"]] = kam.get(k["art"], 0.0) + k["ende"] - k["start"]
+    if kam:
+        gesamt = sum(kam.values()) or 1.0
+        zeile = "- Camera: " + ", ".join(f"{KAMERA_EN.get(a, a)} {round(100 * d / gesamt)} %"
+                                         for a, d in sorted(kam.items(), key=lambda x: -x[1]) if d / gesamt >= 0.05)
+        cad = (motion or {}).get("cadence") or {}
+        if cad.get("held_share") is not None:
+            zeile += f"; held frames {round(100 * cad['held_share'])} %"
+        z.append(zeile)
+    if ton:
+        if not ton.get("sprache_aktiv", True):
+            zeile = "- Speech: not checked (--no-speech)"
+        elif ton.get("sprache_fehler"):
+            zeile = "- Speech: recognition failed"
+        else:
+            worte = len(ton.get("woerter") or []) or sum(len(s["text"].split()) for s in ton.get("sprache") or [])
+            zeile = (f"- Speech: yes, language {ton.get('sprache_sprache') or '?'}, about {worte} words"
+                     if worte else "- Speech: none detected")
+        subs = [s for s, _ in untertitel_dateien(ordner)]
+        if subs:
+            zeile += f"; platform subtitles: {', '.join(subs[:3])}"
+        z.append(zeile)
+    punkte = blickpunkte(anker, motion, ordner)
+    if punkte:
+        z.append("- Where to look first: " + "; ".join(
+            f"{zeit(t)} {grund}" + (f" `{bild}`" if bild else "") for t, grund, bild in punkte))
+    return ["## At a glance", "", *z[:8], ""]
+
+
+def schreibe_bericht(video, ordner, anker, strom, frage, motion=None):
     v, rh, ton = anker["video"], anker.get("schnittrhythmus", {}), anker.get("ton")
     z = [f"# Video erlebt: {Path(video).name}", "",
          "**So lesen:** *Gemessen* ist verlaesslich. *Wahrgenommen* stammt von einem kleinen lokalen Videomodell "
@@ -439,12 +924,14 @@ def schreibe_bericht(video, ordner, anker, strom, frage):
     else:
         z.append("- Ton: keiner")
     z += text_mit_zeiten(ton)
+    z += untertitel_zeilen(ordner, ton)
     z += ["", "Szenen:", "", "| Szene | Zeit | Bewegung | Verlauf | Kamera | Farben |", "|---|---|---|---|---|---|"]
     for s, ps in zip(anker["szenen"], anker.get("pro_szene", [])):
         kam = ps.get("kamera")
         kam = kam if isinstance(kam, str) else (kam or {}).get("art", "")
         z.append(f"| {s['nr']} | {zeit(s['start'])}-{zeit(s['ende'])} | {ps.get('bewegung_mittel', '')} | {ps.get('verlauf', '')} "
                  f"| {kam} | {' '.join(ps.get('palette', [])[:4])} |")
+    z += motion_zeilen(motion, ordner)
 
     if strom:
         g = strom["ganzes"]
@@ -488,13 +975,15 @@ def schreibe_bericht(video, ordner, anker, strom, frage):
     if VERBORGEN:
         z += ["", "## Versteckte Formen (nur in Bewegung oder Flimmern)", ""]
         if VERBORGEN_TREFFER:
-            z += ["Karten: `versteckt_karte.png` ist die verlaesslichste Karte (hell/dunkel = Form gegen Umfeld). Im selben "
-                  "Ordner `bewegungsbild.png` (Farbe = Bewegungsrichtung), `stetigkeit.png`, `wechselrate.png`, "
-                  "`wechseltakt.png`, `wechselzwei.png` (Flimmern). Karte ansehen und deuten; das Urteil ist eine "
-                  "Wahrscheinlichkeit, keine Lesung.", ""]
+            z += ["The tool only says that and where something is; what it is, you read yourself. Start with "
+                  "`versteckt_ausschnitt.png` (left: the most reliable map cut to the area, contrast-stretched and "
+                  "enlarged; right: the same window of a normal frame). Same folder: `bewegungsbild.png` (colour = "
+                  "direction of motion), `stetigkeit.png`, `wechselrate.png`, `wechseltakt.png`, `wechselzwei.png` "
+                  "(flicker). The verdict is a likelihood, not a reading.", ""]
         z += VERBORGEN
     if frage:
         z += ["", f"**Frage des Nutzers:** {frage}"]
+    z[2:2] = kurzfassung_zeilen(anker, motion, ordner)
     (ordner / "bericht.md").write_text("\n".join(z) + "\n", encoding="utf-8")
     return ordner / "bericht.md"
 
@@ -511,11 +1000,71 @@ def parse_args(argv=None):
                    help="skip music analysis and comparison with the video (saves about 5-20 seconds)")
     p.add_argument("--ohne-verborgen", "--no-hidden", action="store_true",
                    help="skip the search for shapes hidden in motion or flicker")
+    p.add_argument("--ohne-motion", "--no-motion", dest="ohne_motion", action="store_true",
+                   help="skip beat timing and frame cadence (motion.py)")
     p.add_argument("--nur-anker", "--measure-only", action="store_true", help="measure without the video model")
     p.add_argument("--erlaube-lang", "--allow-long", action="store_true",
                    help="analyse videos longer than 15 minutes anyway (needs a lot of memory)")
     p.add_argument("--song", help='supply "Title - Artist" when the platform omits the song')
+    p.add_argument("--neu", "--fresh", dest="fresh", action="store_true",
+                   help="measure again even if the output folder already holds a result for this video")
     return p.parse_args(argv)
+
+
+def _gesamtbild(video, ordner, anker):
+    try:
+        from gesamtbild import gesamtbild
+        gesamtbild(str(video), str(ordner), anker.get("schnitte", []), dauer=anker["video"]["dauer"])
+    except Exception as e:
+        print(f"Hinweis: Gesamtbild fehlgeschlagen: {e}", file=sys.stderr)
+
+
+def _messen(a, video, ordner, t0):
+    """Measure everything; returns (anker, motion, failed parts, listening model missing)."""
+    from anker import analysiere, VideoZuLang, AUSFAELLE
+    print("Messe Schnitte, Bewegung, Farbe und Ton ...")
+    try:
+        anker = analysiere(str(video), str(ordner), sprache=not a.ohne_sprache, klang=not a.ohne_klang,
+                           musik=not a.ohne_musik, erlaube_lang=a.erlaube_lang)
+    except VideoZuLang as e:
+        sys.exit(str(e))
+    except RuntimeError:
+        sys.exit(f"Fehler: Video konnte nicht gelesen werden (could not read video file): {video}")
+    if anker is None:
+        anker = json.loads((ordner / "anker.json").read_text(encoding="utf-8"))
+    print(f"Anker fertig nach {time.time() - t0:.0f} s")
+    _gesamtbild(video, ordner, anker)
+    motion, ausfaelle, ohne_hoermodell = None, list(AUSFAELLE), False
+    ton = anker.get("ton") or {}
+    if ton.get("sprache_fehler"):
+        ausfaelle.append("speech recognition")
+    klang_feld = ton.get("klang")
+    if not a.ohne_klang and klang_feld and not klang_feld.get("gehoert"):
+        from klang import hoer_modell_da
+        if hoer_modell_da():
+            ausfaelle.append("listening model")
+        else:
+            ohne_hoermodell = True      # not set up: keep the result until the model can be reached
+    if not a.ohne_motion:
+        t1 = time.time()
+        try:
+            from motion import analyse
+            motion = analyse(str(video), str(ordner))
+            print(f"Motion timing: {time.time() - t1:.0f} s")
+        except Exception as e:
+            print(f"Note: motion timing failed: {e}", file=sys.stderr)
+            ausfaelle.append("motion timing")
+    if not a.ohne_verborgen:
+        t1 = time.time()
+        verborgene_bewegung(video, ordner, anker)
+        print(f"Suche nach versteckten Formen: {time.time() - t1:.0f} s")
+        if VERBORGEN_FEHLER:
+            ausfaelle.append("hidden shape search")
+    else:
+        VERBORGEN.clear()
+        VERBORGEN_TREFFER.clear()
+        VERBORGEN_INFO.clear()
+    return anker, motion, ausfaelle, ohne_hoermodell
 
 
 def main():
@@ -541,29 +1090,25 @@ def main():
     eigener_ordner = not a.ausgabe and (bool(re.match(r"^https?://", a.quelle)) or (ordner / "anker.json").exists())
     angaben_uebernehmen(ordner, video_kennung(a.quelle, video), song, eigener_ordner)
 
-    from anker import analysiere, VideoZuLang
-    print("Messe Schnitte, Bewegung, Farbe und Ton ...")
-    try:
-        anker = analysiere(str(video), str(ordner), sprache=not a.ohne_sprache, klang=not a.ohne_klang,
-                           musik=not a.ohne_musik, erlaube_lang=a.erlaube_lang)
-    except VideoZuLang as e:
-        sys.exit(str(e))
-    except RuntimeError:
-        sys.exit(f"Fehler: Video konnte nicht gelesen werden (could not read video file): {video}")
-    if anker is None:
+    kennung, optionen, version = inhalt_kennung(a.quelle, video), cache_optionen(a), code_version()
+    cache = None if a.fresh else lies_cache(ordner, kennung, optionen, version)
+    if cache:
+        print(f"cache: reused {ordner}")
         anker = json.loads((ordner / "anker.json").read_text(encoding="utf-8"))
-    print(f"Anker fertig nach {time.time() - t0:.0f} s")
-    try:
-        from gesamtbild import gesamtbild
-        gesamtbild(str(video), str(ordner), anker.get("schnitte", []), dauer=anker["video"]["dauer"])
-    except Exception as e:
-        print(f"Hinweis: Gesamtbild fehlgeschlagen: {e}", file=sys.stderr)
-    if not a.ohne_verborgen:
-        t1 = time.time()
-        verborgene_bewegung(video, ordner, anker)
-        print(f"Suche nach versteckten Formen: {time.time() - t1:.0f} s")
+        motion = json.loads((ordner / "motion.json").read_text(encoding="utf-8")) if optionen["motion"] else None
+        VERBORGEN[:] = cache.get("hidden") or []
+        VERBORGEN_TREFFER[:] = cache.get("hidden_hits") or []
+        VERBORGEN_INFO[:] = cache.get("hidden_info") or []
+        if not (ordner / "gesamtbild.png").is_file():
+            _gesamtbild(video, ordner, anker)
     else:
-        VERBORGEN.clear()
+        # A run that stops half way must not leave a fingerprint for files it overwrote.
+        (ordner / CACHE_DATEI).unlink(missing_ok=True)
+        anker, motion, ausfaelle, ohne_hoermodell = _messen(a, video, ordner, t0)
+        if ausfaelle:
+            print(f"Note: result not cached, the next run measures again. Failed: {', '.join(ausfaelle)}")
+        else:
+            schreibe_cache(ordner, kennung, optionen, version, ohne_hoermodell)
 
     strom = None
     if not a.nur_anker:
@@ -571,7 +1116,7 @@ def main():
         print("Videomodell schaut das Video ...")
         strom = erlebe(str(video), str(ordner), frage=a.frage)
 
-    bericht = schreibe_bericht(video, ordner, anker, strom, a.frage)
+    bericht = schreibe_bericht(video, ordner, anker, strom, a.frage, motion)
     print(f"Fertig nach {time.time() - t0:.0f} s")
     print(f"BERICHT: {bericht}")
     print(f"UEBERSICHT: {ordner / 'zeitachse.png'}")
