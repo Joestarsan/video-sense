@@ -112,11 +112,12 @@ def fakten_fuer_clip(anker, a, b):
         l = mittel_im_fenster(ton["lautstaerke"]["wert"], ton["lautstaerke"].get("hz", 10), a, b)
         lst = stufe(l, ton["lautstaerke"]["wert"], ["very quiet", "quiet", "medium", "loud", "very loud"])
         beats = [x for x in ton.get("beats", []) if a <= x < b]
-        if not ton.get("tempo_bpm") and not ton.get("beats"):
+        if not any(ton["lautstaerke"]["wert"]):
             z.append("Audio: silent.")
         elif lst:
-            z.append(f"Audio (you cannot hear it, this is measured): loudness {lst}, "
-                     f"{len(beats)} beats at about {ton.get('tempo_bpm') or '?'} BPM.")
+            beat_text = (f", {len(beats)} beats at about {ton.get('tempo_bpm') or '?'} BPM"
+                         if ton.get("tempo_bpm") or ton.get("beats") else "")
+            z.append(f"Audio (you cannot hear it, this is measured): loudness {lst}{beat_text}.")
             daten["lautstaerke"] = lst
         gesagt = " ".join(s["text"].strip() for s in ton.get("sprache", []) if s["ende"] > a and s["start"] < b)
         if gesagt:
