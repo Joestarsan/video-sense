@@ -21,12 +21,15 @@ import sys
 import time
 from pathlib import Path
 
+import stuecke
+
 PROJEKT = Path(__file__).resolve().parent
 WURZEL = Path(os.environ.get("VIDEO_SENSE_OUT") or PROJEKT / "ausgabe")
 BEHALTEN = {"bericht.md", "anker.json", "quelle.json", "motion.json", "motion.md"}
 EIGENE_DATEIEN = BEHALTEN | {"cache.json", "strom.json", "zeitachse.png", "gesamtbild.png", "zeitscheibe.png",
                              "sammelbild.jpg"}
-EIGENE_ORDNER = {"streifen", "uebergaenge", "spuren", "bewegungsbilder"}
+EIGENE_ORDNER = {"streifen", "uebergaenge", "spuren", "bewegungsbilder",
+                 "stuecke"}       # section cache of an interrupted run (bildanalyse.py)
 # textbild.py: the report points to the proof pictures, so --nur-bilder keeps text_belege
 BEHALTEN |= {"text.json", "text.md", "text_belege"}
 EIGENE_DATEIEN |= {"text.json", "text.md", "text_uebersicht.jpg"}
@@ -34,6 +37,10 @@ EIGENE_ORDNER |= {"text_belege"}
 # Written by zeitliste.py; text, so --images-only keeps them.
 BEHALTEN |= {"timeline.tsv", "timeline_kurz.tsv"}
 EIGENE_DATEIEN |= {"timeline.tsv", "timeline_kurz.tsv"}
+
+
+# erleben.py: which stages of an unfinished run are done
+EIGENE_DATEIEN |= {"stand.json"}
 
 
 def groesse(p):
@@ -79,7 +86,7 @@ def eigene(p):
     """Was Video Sense selbst in den Ordner geschrieben hat, in der obersten Ebene."""
     geladen = (p / "quelle.txt").is_file()  # nur bei einer URL: dann ist quelle.* der Download
     for f in p.iterdir():
-        if f.is_symlink():
+        if stuecke.ist_link(f):
             continue
         if f.is_dir():
             if f.name in EIGENE_ORDNER:
@@ -97,7 +104,10 @@ def loesche(p, nur_bilder=False):
     for f in list(eigene(p)):
         if nur_bilder and f.name in BEHALTEN:
             continue
-        shutil.rmtree(f) if f.is_dir() else f.unlink()
+        if f.name == "stuecke" and f.is_dir():
+            stuecke.raeume(f)           # only our own files in it
+        else:
+            shutil.rmtree(f) if f.is_dir() else f.unlink()
     if not any(p.iterdir()):
         p.rmdir()
     elif not nur_bilder:
