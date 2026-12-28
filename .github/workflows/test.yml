@@ -79,6 +79,7 @@ jobs:
           python tests/test_gesang.py
           python tests/test_zeit.py
           python tests/test_aufraeumen.py
+          python tests/test_aufraeumen_eigene.py
           python tests/test_export.py
           python tests/test_motion.py
           python tests/test_bildstrom.py
@@ -95,6 +96,10 @@ jobs:
           python tests/test_text_budget.py
           python tests/test_kapitel.py
           python tests/test_zeitliste.py
+          python tests/test_zeige.py
+          python tests/test_zeige_text.py
+          python tests/test_uebersicht.py
+          python tests/test_show_followups.py
           python tests/test_lang.py
           python ab/tests/test_geschmack.py
           python ab/tests/test_server.py

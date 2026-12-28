@@ -3,8 +3,12 @@
     python scripts/run.py batch <folder> [options]
 
 Options are passed on to erleben.py. Files that are not videos are skipped.
+At the end one overview of all of them is written: uebersicht.md (a table) and uebersicht.jpg (a tile per video),
+in <output base>/uebersicht-<folder name>-<id of its path>/ (uebersicht.py), so equally named folders stay apart.
 --out/--ausgabe is refused: each video keeps its own output folder.
 """
+import hashlib
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -37,6 +41,27 @@ def error_reason(result):
     return f"exit code {result.returncode}"
 
 
+def overview(folder, measured):
+    """Writes the overview next to the output folders and prints where it is. Never stops the batch."""
+    base = next((Path(ordner).parent for _, ordner, error in measured if error is None and ordner), None)
+    if base is None:                    # every video failed: still find and remove an earlier overview
+        base = Path(os.environ.get("VIDEO_SENSE_OUT") or ROOT / "ausgabe")
+    try:
+        sys.path.insert(0, str(ROOT))
+        sys.path.insert(0, str(ROOT / "scripts"))
+        from erleben import kurzname
+        import uebersicht
+        source = folder.resolve()
+        digest = hashlib.sha1(os.path.normcase(str(source)).encode("utf-8")).hexdigest()[:6]
+        written = uebersicht.write(measured, base / ("uebersicht-%s-%s" % (kurzname(source.name), digest)))
+    except Exception as e:
+        print(f"Note: overview of all videos failed: {e}", file=sys.stderr)
+        return []
+    for path in written:
+        print(f"OVERVIEW: {path}")
+    return written
+
+
 def main(argv=None):
     args = list(sys.argv[1:] if argv is None else argv)
     if any(a in ("-h", "--help") for a in args):
@@ -58,7 +83,7 @@ def main(argv=None):
     if not dateien:
         print(f"Fehler: Keine Videodateien in {folder} gefunden.", file=sys.stderr)
         return 1
-    failed = 0
+    failed, measured = 0, []
     for i, video in enumerate(dateien, 1):
         print(f"[{i}/{len(dateien)}] {video.name}", flush=True)
         result = subprocess.run(
@@ -67,12 +92,18 @@ def main(argv=None):
         )
         if result.returncode == 0:
             ordner = output_folder(result.stdout)
+            measured.append((video.name, ordner, None if ordner else "no report"))
             print(f"OK   {video.name} -> {ordner or '?'}")
         else:
             failed += 1
+            measured.append((video.name, None, error_reason(result)))
             print(f"FEHLER {video.name}: {error_reason(result)}")
     print(f"{len(dateien) - failed} von {len(dateien)} Videos analysiert.")
-    print('Next: read each bericht.md only up to the end of "At a glance" and look at its sammelbild.jpg.')
+    if overview(folder, measured):
+        print("Next: read uebersicht.md and look at uebersicht.jpg; open a video's own report only for an open "
+              "question.")
+    else:
+        print('Next: read each bericht.md only up to the end of "At a glance" and look at its sammelbild.jpg.')
     return 1 if failed else 0
 
 

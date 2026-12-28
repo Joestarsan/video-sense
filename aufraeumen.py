@@ -16,6 +16,7 @@ Ausgabe-Wurzel: $VIDEO_SENSE_OUT, sonst <repo>/ausgabe.
 import argparse
 import math
 import os
+import re
 import shutil
 import sys
 import time
@@ -37,6 +38,12 @@ EIGENE_ORDNER |= {"text_belege"}
 # Written by zeitliste.py; text, so --images-only keeps them.
 BEHALTEN |= {"timeline.tsv", "timeline_kurz.tsv"}
 EIGENE_DATEIEN |= {"timeline.tsv", "timeline_kurz.tsv"}
+# Pictures asked for with "show" (scripts/zeige.py). Only its own pictures go, the folder only when then empty.
+EIGENE_ORDNER |= {"zeige"}
+ZEIGE_BILD = re.compile(r"zeige_\d+\.\d\d(-\d+\.\d\d)?\.jpg")
+# The overview of a batch run (scripts/uebersicht.py); these names count only if ist_uebersicht() says so.
+BEHALTEN |= {"uebersicht.md"}
+UEBERSICHT_DATEIEN = {"uebersicht.md", "uebersicht.jpg"}
 
 
 # erleben.py: which stages of an unfinished run are done
@@ -49,7 +56,16 @@ def groesse(p):
 
 def ist_ausgabe(p):
     p = Path(p)
-    return p.is_dir() and ((p / "anker.json").exists() or (p / "bericht.md").exists())
+    return p.is_dir() and ((p / "anker.json").exists() or (p / "bericht.md").exists() or ist_uebersicht(p))
+
+
+def ist_uebersicht(p):
+    """True for the folder of a batch overview: only its own first line counts, not the file name."""
+    try:
+        with open(Path(p) / "uebersicht.md", "rb") as datei:
+            return datei.readline().strip() == b"# video-sense batch overview"
+    except OSError:
+        return False
 
 
 def geaendert(p):
@@ -85,14 +101,24 @@ def mb(b):
 def eigene(p):
     """Was Video Sense selbst in den Ordner geschrieben hat, in der obersten Ebene."""
     geladen = (p / "quelle.txt").is_file()  # nur bei einer URL: dann ist quelle.* der Download
+    namen = EIGENE_DATEIEN | (UEBERSICHT_DATEIEN if ist_uebersicht(p) else set())
     for f in p.iterdir():
-        if stuecke.ist_link(f):
+        if stuecke.ist_link(f):  # Video Sense legt keine Links an
             continue
         if f.is_dir():
             if f.name in EIGENE_ORDNER:
                 yield f
-        elif f.name in EIGENE_DATEIEN or (geladen and f.name.startswith("quelle.")):
+        elif f.name in namen or (geladen and f.name.startswith("quelle.")):
             yield f
+
+
+def leere_zeige(ordner):
+    """Loescht die Bilder von zeige.py; eigene Dateien und dann auch der Ordner bleiben."""
+    for f in list(ordner.iterdir()):
+        if ZEIGE_BILD.fullmatch(f.name) and not stuecke.ist_link(f) and f.is_file():
+            f.unlink()
+    if not any(ordner.iterdir()):
+        ordner.rmdir()
 
 
 def loesche(p, nur_bilder=False):
@@ -106,8 +132,12 @@ def loesche(p, nur_bilder=False):
             continue
         if f.name == "stuecke" and f.is_dir():
             stuecke.raeume(f)           # only our own files in it
+        elif not f.is_dir():
+            f.unlink()
+        elif f.name == "zeige":
+            leere_zeige(f)
         else:
-            shutil.rmtree(f) if f.is_dir() else f.unlink()
+            shutil.rmtree(f)
     if not any(p.iterdir()):
         p.rmdir()
     elif not nur_bilder:
